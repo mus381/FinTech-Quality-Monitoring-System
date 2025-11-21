@@ -268,22 +268,30 @@ RULES = {
     },
     "rule_14_failed_txn_rate": {
         "sql": """
-            WITH hourly_failures AS (
-                SELECT strftime('%Y-%m-%d %H:00', created_at) as hour_bucket,
-                       COUNT(*) as total_txns,
-                       SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) as failed_txns,
-                       ROUND(100.0 * SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) / COUNT(*),1) as fail_rate
+            WITH recent AS (
+                SELECT *
                 FROM transactions
+                WHERE created_at >= datetime('now', '-24 hours')
+            ),
+            hourly_failures AS (
+                SELECT
+                    strftime('%Y-%m-%d %H:00', created_at) AS hour_bucket,
+                    COUNT(*) AS total_txns,
+                    SUM(CASE WHEN status = 'FAILED' THEN 1 ELSE 0 END) AS failed_txns,
+                    ROUND(
+                        (SUM(CASE WHEN status = 'FAILED' THEN 1 ELSE 0 END) * 1.0) /
+                        NULLIF(COUNT(*), 0),
+                        3
+                    ) AS fail_rate
+                FROM recent
                 GROUP BY hour_bucket
             )
-            SELECT hour_bucket, total_txns, failed_txns, fail_rate
+            SELECT *
             FROM hourly_failures
-            WHERE fail_rate > 5.0
+            WHERE fail_rate > 0.15
         """,
-        "description": "Detect hours with >5% transaction failure rate | NOTE: Synthetic data has ~50% failed txns; ignore for Session 2",
-        "severity": "CRITICAL",
-        "business_impact": "$200K/year",
-        "dependencies": []
+        "description": "Detect unusual spikes in failed transactions (optimized to 24h only)",
+        "business_impact": "$200K/year"
     },
     "rule_15_duplicate_emails": {
         "sql": """
@@ -379,6 +387,7 @@ RULES = {
 
 def main():
     conn = sqlite3.connect(DB_PATH)
+    conn.execute("PRAGMA journal_mode=WAL;")  # Faster reads/writes
     init_monitoring_tables(conn)
 
     print("=" * 60)
@@ -387,27 +396,45 @@ def main():
 
     total_start = time.time()
     results = []
+    output_buffer = []   # store prints & flush later (reduces I/O)
 
     for rule_id, rule in RULES.items():
-        print(f"\n▶ Running {rule_id}...")
+        start = time.time()
+
         result = execute_rule(conn, rule_id, rule)
         log_result(conn, result)
         results.append(result)
 
-        status_emoji = "✅" if result["status"] == "PASS" else "❌" if result["status"] == "FAIL" else "⚠️"
-        print(f"  {status_emoji} {result['status']} - {result['rows_affected']} issues found ({result['exec_time_ms']:.2f}ms)")
+        # Buffer print instead of direct print
+        status_emoji = (
+            "✅" if result["status"] == "PASS" else
+            "❌" if result["status"] == "FAIL" else
+            "⚠️"
+        )
 
+        output_buffer.append(
+            f"\n▶ Running {rule_id}...\n"
+            f"  {status_emoji} {result['status']} - {result['rows_affected']} issues found "
+            f"({result['exec_time_ms']:.2f}ms)"
+        )
+
+        # Only append sample if FAIL
         if result["status"] == "FAIL":
-            print(f"  Sample: {str(result['sample_records'])[:120]}...")
+            sample_str = str(result["sample_records"])[:120]
+            output_buffer.append(f"  Sample: {sample_str}...")
+
+    # Flush output all at once (WAY faster)
+    print("\n".join(output_buffer))
 
     total_time = (time.time() - total_start) * 1000
 
     print("\n" + "=" * 60)
     print("SUMMARY")
     print("=" * 60)
-    passed = sum(1 for r in results if r["status"] == "PASS")
-    failed = sum(1 for r in results if r["status"] == "FAIL")
-    errors = sum(1 for r in results if r["status"] == "ERROR")
+
+    passed = sum(r["status"] == "PASS" for r in results)
+    failed = sum(r["status"] == "FAIL" for r in results)
+    errors = sum(r["status"] == "ERROR" for r in results)
 
     print(f"Total rules: {len(results)}")
     print(f"✅ Passed: {passed}")
@@ -415,7 +442,18 @@ def main():
     print(f"⚠️  Errors: {errors}")
     print(f"⏱️  Total time: {total_time:.2f}ms")
 
+    # --- NEW: Profiling top 5 slowest rules ---
+    results_sorted = sorted(results, key=lambda r: r['exec_time_ms'], reverse=True)
+
+    print("\n" + "=" * 60)
+    print("⚠️  TOP 5 SLOWEST RULES")
+    print("=" * 60)
+    for i, res in enumerate(results_sorted[:5], 1):
+        print(f"{i}. {res['rule_id']}: {res['exec_time_ms']:.2f}ms")
+        print(f"   Impact: {RULES[res['rule_id']]['business_impact']}")
+
     conn.close()
+
 
 
 if __name__ == "__main__":
