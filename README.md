@@ -164,7 +164,5 @@ This is a learning project, but suggestions welcome:
 
 MIT License - feel free to use for learning or as interview portfolio piece.
 
----
 
-**Built as Day 14 capstone of a 2-week SQL learning sprint.**
-[Link to full learning roadmap if you have one]
+
